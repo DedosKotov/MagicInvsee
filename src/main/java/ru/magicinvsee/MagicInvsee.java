@@ -1,21 +1,15 @@
 package ru.magicinvsee;
 
-import java.io.File;
-import java.io.IOException;
 import java.util.*;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.Bukkit;
-import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -29,10 +23,13 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class MagicInvsee extends JavaPlugin implements Listener {
     enum Kind { MAIN, HP, FOOD, XP, WARPS, ENDER }
+
+    record WarpInfo(String name, boolean isPublic, String world, double x, double y, double z, String icon) { }
 
     static final class Menu implements InventoryHolder {
         final Kind kind;
@@ -59,17 +56,11 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
     }
 
-    private File warpFile;
-    private YamlConfiguration warpData;
-
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        warpFile = new File(getDataFolder(), "warps.yml");
-        warpData = YamlConfiguration.loadConfiguration(warpFile);
         getServer().getPluginManager().registerEvents(this, this);
         Objects.requireNonNull(getCommand("invsee")).setExecutor(this);
-        Objects.requireNonNull(getCommand("mwarp")).setExecutor(this);
     }
 
     private static Component text(String s, NamedTextColor c) {
@@ -103,127 +94,24 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         return icon(Material.BARRIER, "Назад", NamedTextColor.RED, "Вернуться в главное меню");
     }
 
-    // ---------- Команды ----------
+    // ---------- Команда ----------
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player player)) {
             say(sender, "Команда только для игрока.", NamedTextColor.RED);
             return true;
         }
-        if (command.getName().equalsIgnoreCase("invsee")) {
-            if (args.length != 1) {
-                say(player, "Использование: /invsee <игрок>", NamedTextColor.YELLOW);
-                return true;
-            }
-            Player target = Bukkit.getPlayerExact(args[0]);
-            if (target == null) {
-                say(player, "Игрок не в сети.", NamedTextColor.RED);
-                return true;
-            }
-            openMain(player, target);
+        if (args.length != 1) {
+            say(player, "Использование: /invsee <игрок>", NamedTextColor.YELLOW);
             return true;
         }
-        return warpCommand(player, args);
-    }
-
-    private boolean warpCommand(Player player, String[] args) {
-        if (args.length == 0) {
-            say(player, "Использование: /mwarp <set|del|list|имя>", NamedTextColor.YELLOW);
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null) {
+            say(player, "Игрок не в сети.", NamedTextColor.RED);
             return true;
         }
-        String sub = args[0].toLowerCase(Locale.ROOT);
-        boolean admin = player.hasPermission("magicinvsee.use");
-        switch (sub) {
-            case "set" -> {
-                if (args.length < 2 || !args[1].matches("[A-Za-z0-9_-]{1,24}")) {
-                    say(player, "Использование: /mwarp set <имя> [private]. Имя: латиница, цифры, _ и -.", NamedTextColor.YELLOW);
-                    return true;
-                }
-                String key = args[1].toLowerCase(Locale.ROOT);
-                String p = "warps." + key;
-                String owner = warpData.getString(p + ".owner");
-                if (owner != null && !owner.equals(player.getUniqueId().toString()) && !admin) {
-                    say(player, "Этот варп принадлежит другому игроку.", NamedTextColor.RED);
-                    return true;
-                }
-                Location l = player.getLocation();
-                warpData.set(p + ".owner", player.getUniqueId().toString());
-                warpData.set(p + ".private", args.length > 2 && args[2].equalsIgnoreCase("private"));
-                warpData.set(p + ".world", l.getWorld().getName());
-                warpData.set(p + ".x", l.getX());
-                warpData.set(p + ".y", l.getY());
-                warpData.set(p + ".z", l.getZ());
-                warpData.set(p + ".yaw", (double) l.getYaw());
-                warpData.set(p + ".pitch", (double) l.getPitch());
-                saveWarps();
-                say(player, "Варп «" + key + "» сохранён.", NamedTextColor.GREEN);
-            }
-            case "del" -> {
-                if (args.length < 2) {
-                    say(player, "Использование: /mwarp del <имя>", NamedTextColor.YELLOW);
-                    return true;
-                }
-                String key = args[1].toLowerCase(Locale.ROOT);
-                String owner = warpData.getString("warps." + key + ".owner");
-                if (owner == null) {
-                    say(player, "Такого варпа нет.", NamedTextColor.RED);
-                } else if (!owner.equals(player.getUniqueId().toString()) && !admin) {
-                    say(player, "Это не твой варп.", NamedTextColor.RED);
-                } else {
-                    warpData.set("warps." + key, null);
-                    saveWarps();
-                    say(player, "Варп удалён.", NamedTextColor.GREEN);
-                }
-            }
-            case "list" -> {
-                List<String> mine = warpsOf(player.getUniqueId());
-                say(player, mine.isEmpty() ? "У тебя нет варпов." : "Твои варпы: " + String.join(", ", mine), NamedTextColor.YELLOW);
-            }
-            default -> teleportToWarp(player, sub);
-        }
+        openMain(player, target);
         return true;
-    }
-
-    private void teleportToWarp(Player player, String key) {
-        String p = "warps." + key;
-        String owner = warpData.getString(p + ".owner");
-        if (owner == null) {
-            say(player, "Такого варпа нет.", NamedTextColor.RED);
-            return;
-        }
-        boolean mine = owner.equals(player.getUniqueId().toString());
-        if (warpData.getBoolean(p + ".private") && !mine && !player.hasPermission("magicinvsee.use")) {
-            say(player, "Это приватный варп.", NamedTextColor.RED);
-            return;
-        }
-        World world = Bukkit.getWorld(warpData.getString(p + ".world", ""));
-        if (world == null) {
-            say(player, "Мир варпа не загружен.", NamedTextColor.RED);
-            return;
-        }
-        Location loc = new Location(world, warpData.getDouble(p + ".x"), warpData.getDouble(p + ".y"),
-                warpData.getDouble(p + ".z"), (float) warpData.getDouble(p + ".yaw"), (float) warpData.getDouble(p + ".pitch"));
-        player.teleportAsync(loc);
-        say(player, "Телепортация на варп «" + key + "».", NamedTextColor.GREEN);
-    }
-
-    private List<String> warpsOf(UUID id) {
-        List<String> result = new ArrayList<>();
-        ConfigurationSection sec = warpData.getConfigurationSection("warps");
-        if (sec == null) return result;
-        for (String k : sec.getKeys(false)) {
-            if (id.toString().equals(sec.getString(k + ".owner"))) result.add(k);
-        }
-        Collections.sort(result);
-        return result;
-    }
-
-    private void saveWarps() {
-        try {
-            warpData.save(warpFile);
-        } catch (IOException ex) {
-            getLogger().severe("Не удалось сохранить warps.yml: " + ex.getMessage());
-        }
     }
 
     // ---------- Главное меню ----------
@@ -248,7 +136,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         for (int i = 45; i < 54; i++) in.setItem(i, pane());
         in.setItem(45, icon(Material.GOLDEN_APPLE, "Уровень HP", NamedTextColor.GOLD, "Нажми, чтобы изменить здоровье"));
         in.setItem(46, icon(Material.COOKED_BEEF, "Уровень сытости", NamedTextColor.GOLD, "Нажми, чтобы изменить сытость"));
-        in.setItem(48, icon(Material.BLAZE_ROD, "Варпы игрока", NamedTextColor.GOLD, "Публичные и приватные варпы"));
+        in.setItem(48, icon(Material.BLAZE_ROD, "Варпы игрока", NamedTextColor.GOLD, "Варпы из плагина WarpMc"));
         in.setItem(50, icon(Material.ARROW, "Регионы игрока", NamedTextColor.GOLD, "Регионы игрока"));
         in.setItem(52, icon(Material.EXPERIENCE_BOTTLE, "Уровень опыта", NamedTextColor.GOLD, "Нажми, чтобы изменить опыт"));
         in.setItem(53, icon(Material.ENDER_CHEST, "Эндер-сундук", NamedTextColor.GOLD, "Содержимое эндер-сундука"));
@@ -348,25 +236,60 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
     }
 
-    // ---------- Варпы ----------
+    // ---------- Варпы (WarpMc) ----------
+    private List<WarpInfo> loadWarpMcWarps(Plugin warpMc, UUID owner) throws ReflectiveOperationException {
+        Object manager = warpMc.getClass().getMethod("getWarpManager").invoke(warpMc);
+        List<?> raw = (List<?>) manager.getClass().getMethod("getWarpsOfOwner", UUID.class).invoke(manager, owner);
+        List<WarpInfo> result = new ArrayList<>();
+        for (Object w : raw) {
+            Class<?> c = w.getClass();
+            String name = (String) c.getMethod("getName").invoke(w);
+            Object status = c.getMethod("getStatus").invoke(w);
+            boolean isPublic = status != null && status.toString().equals("PUBLIC");
+            String world = (String) c.getMethod("getWorldName").invoke(w);
+            double x = (double) c.getMethod("getX").invoke(w);
+            double y = (double) c.getMethod("getY").invoke(w);
+            double z = (double) c.getMethod("getZ").invoke(w);
+            String icon = (String) c.getMethod("getIconMaterialName").invoke(w);
+            result.add(new WarpInfo(name, isPublic, world, x, y, z, icon));
+        }
+        result.sort(Comparator.comparing(WarpInfo::name, String.CASE_INSENSITIVE_ORDER));
+        return result;
+    }
+
     private void openWarps(Player viewer, Player t) {
+        Plugin warpMc = Bukkit.getPluginManager().getPlugin("WarpMc");
+        if (warpMc == null || !warpMc.isEnabled()) {
+            say(viewer, "Плагин WarpMc не установлен или отключён.", NamedTextColor.RED);
+            return;
+        }
+        List<WarpInfo> warps;
+        try {
+            warps = loadWarpMcWarps(warpMc, t.getUniqueId());
+        } catch (ReflectiveOperationException | ClassCastException ex) {
+            getLogger().warning("Не удалось получить варпы из WarpMc: " + ex);
+            say(viewer, "Не удалось получить варпы из WarpMc. Подробности в консоли.", NamedTextColor.RED);
+            return;
+        }
+
         Menu m = new Menu(Kind.WARPS, t.getUniqueId());
         m.init(54, Component.text("MagicInvsee: варпы " + t.getName()));
-        List<String> keys = warpsOf(t.getUniqueId());
         int slot = 0;
-        for (String key : keys) {
+        for (WarpInfo w : warps) {
             if (slot >= 45) break;
-            String p = "warps." + key;
-            boolean priv = warpData.getBoolean(p + ".private");
-            m.warps.put(slot, key);
-            m.inv.setItem(slot++, icon(priv ? Material.ENDER_EYE : Material.ENDER_PEARL, key,
-                    priv ? NamedTextColor.RED : NamedTextColor.AQUA,
-                    priv ? "Приватный" : "Публичный",
-                    String.format(Locale.ROOT, "%s: %.0f, %.0f, %.0f", warpData.getString(p + ".world"),
-                            warpData.getDouble(p + ".x"), warpData.getDouble(p + ".y"), warpData.getDouble(p + ".z")),
+            Material mat = null;
+            if (w.icon() != null && !w.icon().isBlank()) mat = Material.matchMaterial(w.icon());
+            if (mat == null || mat.isAir() || !mat.isItem()) {
+                mat = w.isPublic() ? Material.ENDER_PEARL : Material.ENDER_EYE;
+            }
+            m.warps.put(slot, w.name());
+            m.inv.setItem(slot++, icon(mat, w.name(),
+                    w.isPublic() ? NamedTextColor.AQUA : NamedTextColor.RED,
+                    w.isPublic() ? "Публичный" : "Приватный",
+                    String.format(Locale.ROOT, "%s: %.0f, %.0f, %.0f", w.world(), w.x(), w.y(), w.z()),
                     "Нажми, чтобы телепортироваться"));
         }
-        if (keys.isEmpty()) m.inv.setItem(22, icon(Material.PAPER, "Варпов нет", NamedTextColor.GRAY));
+        if (warps.isEmpty()) m.inv.setItem(22, icon(Material.PAPER, "Варпов нет", NamedTextColor.GRAY));
         for (int i = 45; i < 53; i++) m.inv.setItem(i, pane());
         m.inv.setItem(53, backButton());
         viewer.openInventory(m.inv);
@@ -464,7 +387,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
                 String key = m.warps.get(raw);
                 if (key != null) {
                     viewer.closeInventory();
-                    teleportToWarp(viewer, key);
+                    Bukkit.getScheduler().runTask(this, () -> viewer.performCommand("warp " + key));
                 }
             }
             return;

@@ -3,15 +3,13 @@ version: '0.1.0'
 main: ru.magicinvsee.MagicInvsee
 api-version: '26.2'
 description: 'Меню управления игроком'
+softdepend: [WarpMc]
 commands:
   invsee:
     description: 'Открыть меню игрока'
     usage: '/invsee <игрок>'
     aliases: [mi]
     permission: magicinvsee.use
-  mwarp:
-    description: 'Варпы MagicInvsee'
-    usage: '/mwarp <set|del|list|имя>'
 permissions:
   magicinvsee.use:
     default: op
