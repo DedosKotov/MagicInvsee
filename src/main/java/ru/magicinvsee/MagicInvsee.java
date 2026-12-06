@@ -5,7 +5,9 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.command.Command;
@@ -27,14 +29,17 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class MagicInvsee extends JavaPlugin implements Listener {
-    enum Kind { MAIN, HP, FOOD, XP, WARPS, ENDER }
+    enum Kind { MAIN, HP, FOOD, XP, WARPS, ENDER, REGIONS }
 
     record WarpInfo(String name, boolean isPublic, String world, double x, double y, double z, String icon) { }
+
+    record RegionInfo(String id, String world, boolean owner, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) { }
 
     static final class Menu implements InventoryHolder {
         final Kind kind;
         final UUID target;
         final Map<Integer, String> warps = new HashMap<>();
+        final Map<Integer, RegionInfo> regions = new HashMap<>();
         Inventory inv;
 
         Menu(Kind kind, UUID target) {
@@ -137,7 +142,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         in.setItem(45, icon(Material.GOLDEN_APPLE, "Уровень HP", NamedTextColor.GOLD, "Нажми, чтобы изменить здоровье"));
         in.setItem(46, icon(Material.COOKED_BEEF, "Уровень сытости", NamedTextColor.GOLD, "Нажми, чтобы изменить сытость"));
         in.setItem(48, icon(Material.BLAZE_ROD, "Варпы игрока", NamedTextColor.GOLD, "Варпы из плагина WarpMc"));
-        in.setItem(50, icon(Material.ARROW, "Регионы игрока", NamedTextColor.GOLD, "Регионы игрока"));
+        in.setItem(50, icon(Material.ARROW, "Регионы игрока", NamedTextColor.GOLD, "Регионы из WorldGuard"));
         in.setItem(52, icon(Material.EXPERIENCE_BOTTLE, "Уровень опыта", NamedTextColor.GOLD, "Нажми, чтобы изменить опыт"));
         in.setItem(53, icon(Material.ENDER_CHEST, "Эндер-сундук", NamedTextColor.GOLD, "Содержимое эндер-сундука"));
     }
@@ -295,6 +300,97 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         viewer.openInventory(m.inv);
     }
 
+    // ---------- Регионы (WorldGuard) ----------
+    private static Object call(Object target, Class<?> type, String name, Object... args) throws ReflectiveOperationException {
+        for (java.lang.reflect.Method m : type.getMethods()) {
+            if (!m.getName().equals(name) || m.getParameterCount() != args.length) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            boolean ok = true;
+            for (int i = 0; i < pt.length; i++) {
+                if (args[i] != null && !pt[i].isInstance(args[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            m.setAccessible(true);
+            return m.invoke(target, args);
+        }
+        throw new NoSuchMethodException(type.getName() + "#" + name);
+    }
+
+    private List<RegionInfo> loadRegions(Plugin wgPlugin, UUID playerId) throws ReflectiveOperationException {
+        ClassLoader cl = wgPlugin.getClass().getClassLoader();
+        Class<?> wgClass = Class.forName("com.sk89q.worldguard.WorldGuard", true, cl);
+        Class<?> adapter = Class.forName("com.sk89q.worldedit.bukkit.BukkitAdapter", true, cl);
+        Object wg = call(null, wgClass, "getInstance");
+        Object platform = call(wg, wg.getClass(), "getPlatform");
+        Object container = call(platform, platform.getClass(), "getRegionContainer");
+        List<RegionInfo> result = new ArrayList<>();
+        for (World world : Bukkit.getWorlds()) {
+            Object weWorld = call(null, adapter, "adapt", world);
+            Object manager = call(container, container.getClass(), "get", weWorld);
+            if (manager == null) continue;
+            Map<?, ?> regions = (Map<?, ?>) call(manager, manager.getClass(), "getRegions");
+            for (Object region : regions.values()) {
+                Class<?> rc = region.getClass();
+                String id = (String) call(region, rc, "getId");
+                if (id.equals("__global__")) continue;
+                Object owners = call(region, rc, "getOwners");
+                Object members = call(region, rc, "getMembers");
+                boolean owner = (boolean) call(owners, owners.getClass(), "contains", playerId);
+                boolean member = !owner && (boolean) call(members, members.getClass(), "contains", playerId);
+                if (!owner && !member) continue;
+                Object min = call(region, rc, "getMinimumPoint");
+                Object max = call(region, rc, "getMaximumPoint");
+                result.add(new RegionInfo(id, world.getName(), owner,
+                        ((Number) call(min, min.getClass(), "getBlockX")).intValue(),
+                        ((Number) call(min, min.getClass(), "getBlockY")).intValue(),
+                        ((Number) call(min, min.getClass(), "getBlockZ")).intValue(),
+                        ((Number) call(max, max.getClass(), "getBlockX")).intValue(),
+                        ((Number) call(max, max.getClass(), "getBlockY")).intValue(),
+                        ((Number) call(max, max.getClass(), "getBlockZ")).intValue()));
+            }
+        }
+        result.sort(Comparator.comparing(RegionInfo::id, String.CASE_INSENSITIVE_ORDER));
+        return result;
+    }
+
+    private void openRegions(Player viewer, Player t) {
+        Plugin wg = Bukkit.getPluginManager().getPlugin("WorldGuard");
+        if (wg == null || !wg.isEnabled()) {
+            say(viewer, "Плагин WorldGuard не установлен или отключён.", NamedTextColor.RED);
+            return;
+        }
+        List<RegionInfo> regions;
+        try {
+            regions = loadRegions(wg, t.getUniqueId());
+        } catch (ReflectiveOperationException | ClassCastException ex) {
+            getLogger().warning("Не удалось получить регионы из WorldGuard: " + ex);
+            say(viewer, "Не удалось получить регионы из WorldGuard. Подробности в консоли.", NamedTextColor.RED);
+            return;
+        }
+
+        Menu m = new Menu(Kind.REGIONS, t.getUniqueId());
+        m.init(54, Component.text("MagicInvsee: регионы " + t.getName()));
+        int slot = 0;
+        for (RegionInfo r : regions) {
+            if (slot >= 45) break;
+            m.regions.put(slot, r);
+            m.inv.setItem(slot++, icon(r.owner() ? Material.GRASS_BLOCK : Material.DIRT, r.id(),
+                    r.owner() ? NamedTextColor.GREEN : NamedTextColor.YELLOW,
+                    r.owner() ? "Владелец" : "Участник",
+                    "Мир: " + r.world(),
+                    String.format(Locale.ROOT, "От %d, %d, %d до %d, %d, %d",
+                            r.minX(), r.minY(), r.minZ(), r.maxX(), r.maxY(), r.maxZ()),
+                    "Нажми, чтобы телепортироваться"));
+        }
+        if (regions.isEmpty()) m.inv.setItem(22, icon(Material.PAPER, "Регионов нет", NamedTextColor.GRAY));
+        for (int i = 45; i < 53; i++) m.inv.setItem(i, pane());
+        m.inv.setItem(53, backButton());
+        viewer.openInventory(m.inv);
+    }
+
     // ---------- События ----------
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onClick(InventoryClickEvent e) {
@@ -332,7 +428,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
                 case 45 -> openAdjust(viewer, t, Kind.HP);
                 case 46 -> openAdjust(viewer, t, Kind.FOOD);
                 case 48 -> openWarps(viewer, t);
-                case 50 -> say(viewer, "Регионы: плагин регионов пока не подключён.", NamedTextColor.YELLOW);
+                case 50 -> openRegions(viewer, t);
                 case 52 -> openAdjust(viewer, t, Kind.XP);
                 case 53 -> openEnder(viewer, t);
                 default -> { }
@@ -388,6 +484,23 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
                 if (key != null) {
                     viewer.closeInventory();
                     Bukkit.getScheduler().runTask(this, () -> viewer.performCommand("warp " + key));
+                }
+            }
+            return;
+        }
+        if (m.kind == Kind.REGIONS) {
+            if (raw == 53) {
+                openMain(viewer, t);
+            } else {
+                RegionInfo r = m.regions.get(raw);
+                World w = r == null ? null : Bukkit.getWorld(r.world());
+                if (r != null && w != null) {
+                    double cx = (r.minX() + r.maxX() + 1) / 2.0;
+                    double cz = (r.minZ() + r.maxZ() + 1) / 2.0;
+                    int y = w.getHighestBlockYAt((int) Math.floor(cx), (int) Math.floor(cz)) + 1;
+                    viewer.closeInventory();
+                    viewer.teleport(new Location(w, cx, y, cz));
+                    say(viewer, "Телепорт в регион " + r.id() + ".", NamedTextColor.GREEN);
                 }
             }
             return;

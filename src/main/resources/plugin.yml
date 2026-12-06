@@ -3,7 +3,7 @@ version: '0.1.0'
 main: ru.magicinvsee.MagicInvsee
 api-version: '26.2'
 description: 'Меню управления игроком'
-softdepend: [WarpMc]
+softdepend: [WarpMc, WorldGuard]
 commands:
   invsee:
     description: 'Открыть меню игрока'
