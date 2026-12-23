@@ -18,13 +18,16 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
-import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import java.io.IOException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -38,6 +41,9 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     static final class Menu implements InventoryHolder {
         final Kind kind;
         final UUID target;
+        final Player session;
+        OfflineReader.Snapshot snapshot;
+        String name;
         final Map<Integer, String> warps = new HashMap<>();
         final Map<Integer, RegionInfo> regions = new HashMap<>();
         Inventory inv;
@@ -45,6 +51,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         Menu(Kind kind, UUID target) {
             this.kind = kind;
             this.target = target;
+            this.session = Bukkit.getPlayer(target);
         }
 
         void init(int size, Component title) {
@@ -110,33 +117,114 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             say(player, "Использование: /invsee <игрок>", NamedTextColor.YELLOW);
             return true;
         }
-        Player target = Bukkit.getPlayerExact(args[0]);
-        if (target == null) {
-            say(player, "Игрок не в сети.", NamedTextColor.RED);
+        if (pending.containsKey(player.getUniqueId())) {
+            say(player, "Дождитесь загрузки предыдущего инвентаря.", NamedTextColor.YELLOW);
             return true;
         }
-        openMain(player, target);
+        if (!cursorFree(player)) return true;
+        String name = args[0];
+        OfflinePlayer target = name.isBlank() ? null : Bukkit.getOfflinePlayerIfCached(name);
+        if (target == null && name.length() == 36) {
+            try {
+                target = Bukkit.getOfflinePlayer(UUID.fromString(name));
+            } catch (IllegalArgumentException ignored) {
+                // Invalid UUID, report as unknown below.
+            }
+        }
+        if (target == null && !Bukkit.getOnlineMode() && name.matches("[a-zA-Z0-9_]{1,16}")) {
+            target = Bukkit.getOfflinePlayer(UUID.nameUUIDFromBytes(
+                    ("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        if (target == null) {
+            say(player, "Игрок не найден в кэше сервера. Укажите UUID.", NamedTextColor.RED);
+        } else if (target.getPlayer() != null) {
+            openMain(player, target.getPlayer());
+        } else {
+            loadOffline(player, target, name);
+        }
         return true;
+    }
+
+    private final Map<UUID, Object> pending = new HashMap<>();
+
+    private OfflineReader reader;
+
+    private void loadOffline(Player viewer, OfflinePlayer target, String name) {
+        try {
+            if (reader == null) reader = OfflineReader.create();
+        } catch (IOException ex) {
+            reportFailure(viewer, ex);
+            return;
+        }
+        UUID id = viewer.getUniqueId();
+        UUID targetId = target.getUniqueId();
+        Object request = new Object();
+        pending.put(id, request);
+        Inventory previous = viewer.getOpenInventory().getTopInventory();
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            OfflineReader.Loaded result = null;
+            Throwable error = null;
+            try {
+                result = reader.read(targetId);
+            } catch (IOException | RuntimeException | LinkageError ex) {
+                error = ex;
+            }
+            OfflineReader.Loaded data = result;
+            Throwable failure = error;
+            if (!isEnabled()) return;
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (!pending.remove(id, request) || !viewer.isOnline() || !viewer.hasPermission("magicinvsee.use")
+                        || viewer.getOpenInventory().getTopInventory() != previous) return;
+                if (!cursorFree(viewer)) return;
+                Player online = Bukkit.getPlayer(targetId);
+                if (online != null) {
+                    openMain(viewer, online);
+                } else if (failure instanceof java.io.FileNotFoundException) {
+                    say(viewer, "Сохранение игрока не найдено. Проверьте ник или UUID.", NamedTextColor.RED);
+                } else if (failure != null) {
+                    reportFailure(viewer, failure);
+                } else {
+                    try {
+                        openOffline(viewer, targetId, name, reader.decode(data), Kind.MAIN);
+                    } catch (IOException | RuntimeException | LinkageError ex) {
+                        reportFailure(viewer, ex);
+                    }
+                }
+            });
+        });
+    }
+
+    private void reportFailure(Player viewer, Throwable ex) {
+        getLogger().log(java.util.logging.Level.WARNING, "Ошибка чтения инвентаря", ex);
+        say(viewer, "Не удалось прочитать инвентарь. Подробности в консоли.", NamedTextColor.RED);
+    }
+
+    private void openOffline(Player viewer, UUID target, String name, OfflineReader.Snapshot data, Kind kind) {
+        Menu m = new Menu(kind, target);
+        m.snapshot = data;
+        m.name = name;
+        boolean main = kind == Kind.MAIN;
+        m.init(main ? 54 : 36, Component.text((main ? "Инвентарь" : "Эндер-сундук") + (data.backup() ? " • офлайн, копия .dat_old • " : " • офлайн • ") + name));
+        for (int i = 0; i < (main ? 41 : 27); i++) {
+            m.inv.setItem(i, SlotEdit.copy(main ? data.inventory()[SlotEdit.playerSlot(i)] : data.enderChest()[i]));
+        }
+        for (int i = main ? 41 : 27; i < m.inv.getSize() - 1; i++) m.inv.setItem(i, pane());
+        m.inv.setItem(main ? 53 : 35, main
+                ? icon(Material.ENDER_CHEST, "Эндер-сундук", NamedTextColor.GOLD, "Только просмотр") : backButton());
+        viewer.openInventory(m.inv);
     }
 
     // ---------- Главное меню ----------
     private void openMain(Player viewer, Player target) {
         Menu m = new Menu(Kind.MAIN, target.getUniqueId());
-        m.init(54, Component.text("MagicInvsee"));
+        m.init(54, Component.text("MagicInvsee: " + target.getName()));
         fillMain(m, target);
         viewer.openInventory(m.inv);
     }
 
     private void fillMain(Menu m, Player t) {
         Inventory in = m.inv;
-        PlayerInventory pi = t.getInventory();
-        for (int i = 0; i < 27; i++) in.setItem(i, pi.getItem(i + 9));
-        for (int i = 0; i < 9; i++) in.setItem(27 + i, pi.getItem(i));
-        in.setItem(36, pi.getHelmet());
-        in.setItem(37, pi.getChestplate());
-        in.setItem(38, pi.getLeggings());
-        in.setItem(39, pi.getBoots());
-        in.setItem(40, pi.getItemInOffHand());
+        for (int i = 0; i < 41; i++) in.setItem(i, SlotEdit.copy(t.getInventory().getItem(SlotEdit.playerSlot(i))));
         for (int i = 41; i < 45; i++) in.setItem(i, pane());
         for (int i = 45; i < 54; i++) in.setItem(i, pane());
         in.setItem(45, icon(Material.GOLDEN_APPLE, "Уровень HP", NamedTextColor.GOLD, "Нажми, чтобы изменить здоровье"));
@@ -147,36 +235,15 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         in.setItem(53, icon(Material.ENDER_CHEST, "Эндер-сундук", NamedTextColor.GOLD, "Содержимое эндер-сундука"));
     }
 
-    private void syncToTarget(Menu m) {
-        Player t = Bukkit.getPlayer(m.target);
-        if (t == null || m.inv == null) return;
-        PlayerInventory pi = t.getInventory();
-        Inventory in = m.inv;
-        for (int i = 0; i < 27; i++) pi.setItem(i + 9, in.getItem(i));
-        for (int i = 0; i < 9; i++) pi.setItem(i, in.getItem(27 + i));
-        pi.setHelmet(in.getItem(36));
-        pi.setChestplate(in.getItem(37));
-        pi.setLeggings(in.getItem(38));
-        pi.setBoots(in.getItem(39));
-        pi.setItemInOffHand(in.getItem(40) == null ? new ItemStack(Material.AIR) : in.getItem(40));
-    }
-
     // ---------- Эндер-сундук ----------
     private void openEnder(Player viewer, Player t) {
         Menu m = new Menu(Kind.ENDER, t.getUniqueId());
         m.init(36, Component.text("MagicInvsee: эндер-сундук " + t.getName()));
         Inventory ec = t.getEnderChest();
-        for (int i = 0; i < 27; i++) m.inv.setItem(i, ec.getItem(i));
+        for (int i = 0; i < 27; i++) m.inv.setItem(i, SlotEdit.copy(ec.getItem(i)));
         for (int i = 27; i < 35; i++) m.inv.setItem(i, pane());
         m.inv.setItem(35, backButton());
         viewer.openInventory(m.inv);
-    }
-
-    private void syncEnder(Menu m) {
-        Player t = Bukkit.getPlayer(m.target);
-        if (t == null || m.inv == null) return;
-        Inventory ec = t.getEnderChest();
-        for (int i = 0; i < 27; i++) ec.setItem(i, m.inv.getItem(i));
     }
 
     // ---------- Меню HP / сытость / опыт ----------
@@ -392,38 +459,79 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     }
 
     // ---------- События ----------
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onClick(InventoryClickEvent e) {
         Inventory top = e.getView().getTopInventory();
         if (!(top.getHolder(false) instanceof Menu m)) return;
-        if (!(e.getWhoClicked() instanceof Player viewer)) return;
-        boolean inTop = e.getClickedInventory() == top;
+        int raw = e.getRawSlot();
+        boolean ordinary = e.getClick() == ClickType.LEFT || e.getClick() == ClickType.RIGHT;
+        if (raw >= top.getSize() && ordinary) return;
+        e.setCancelled(true);
+        if (!(e.getWhoClicked() instanceof Player viewer) || !viewer.hasPermission("magicinvsee.use")
+                || raw < 0 || raw >= top.getSize()) return;
+        int limit = m.kind == Kind.MAIN ? 41 : m.kind == Kind.ENDER ? 27 : 0;
+        if (raw < limit) {
+            if (ordinary && m.snapshot == null && viewer.hasPermission("magicinvsee.edit")
+                    && active(m)) editSlot(viewer, m, raw, e.isRightClick());
+            return;
+        }
+        if (!ordinary && !e.isShiftClick()) return;
+        boolean shift = e.isShiftClick();
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (!viewer.isOnline() || viewer.getOpenInventory().getTopInventory().getHolder(false) != m
+                    || !viewer.hasPermission("magicinvsee.use")) return;
+            if (!cursorFree(viewer)) return;
+            if (m.snapshot != null) {
+                if (Bukkit.getPlayer(m.target) != null) viewer.closeInventory();
+                else if (m.kind == Kind.MAIN && raw == 53)
+                    openOffline(viewer, m.target, m.name, m.snapshot, Kind.ENDER);
+                else if (m.kind == Kind.ENDER && raw == 35)
+                    openOffline(viewer, m.target, m.name, m.snapshot, Kind.MAIN);
+            } else if (active(m)) navigate(viewer, m, raw, shift);
+            else viewer.closeInventory();
+        });
+    }
 
+    private static boolean cursorFree(Player viewer) {
+        if (viewer.getItemOnCursor().isEmpty()) return true;
+        say(viewer, "Сначала положите предмет с курсора в инвентарь.", NamedTextColor.YELLOW);
+        return false;
+    }
+
+    private static boolean active(Menu m) {
+        return m.session != null && m.session.isOnline() && !m.session.isDead()
+                && Bukkit.getPlayer(m.target) == m.session;
+    }
+
+    private void editSlot(Player viewer, Menu m, int raw, boolean right) {
+        boolean main = m.kind == Kind.MAIN;
+        Inventory source = main ? m.session.getInventory() : m.session.getEnderChest();
+        int slot = main ? SlotEdit.playerSlot(raw) : raw;
+        ItemStack live = source.getItem(slot);
+        SlotEdit edit = SlotEdit.plan(m.inv.getItem(raw), live, viewer.getItemOnCursor(), right, source.getMaxStackSize());
+        if (edit == null) {
+            m.inv.setItem(raw, SlotEdit.copy(live));
+            say(viewer, "Перенос отменён. Проверьте содержимое и лимит слота.", NamedTextColor.YELLOW);
+            return;
+        }
+        if (main && raw >= 36 && raw <= 39 && edit.slot() != null) {
+            EquipmentSlot expected = switch (raw) {
+                case 36 -> EquipmentSlot.HEAD;
+                case 37 -> EquipmentSlot.CHEST;
+                case 38 -> EquipmentSlot.LEGS;
+                default -> EquipmentSlot.FEET;
+            };
+            var gear = edit.slot().getData(io.papermc.paper.datacomponent.DataComponentTypes.EQUIPPABLE);
+            if (gear == null || gear.slot() != expected || edit.slot().getAmount() != 1) return;
+        }
+        source.setItem(slot, edit.slot());
+        viewer.setItemOnCursor(edit.cursor());
+        m.inv.setItem(raw, SlotEdit.copy(source.getItem(slot)));
+    }
+
+    private void navigate(Player viewer, Menu m, int raw, boolean shift) {
+        Player t = m.session;
         if (m.kind == Kind.MAIN) {
-            if (e.getClick() == ClickType.DOUBLE_CLICK) {
-                e.setCancelled(true);
-                return;
-            }
-            if (!inTop) {
-                if (e.isShiftClick()) e.setCancelled(true);
-                return;
-            }
-            int raw = e.getRawSlot();
-            if (raw < 41) {
-                if (!viewer.hasPermission("magicinvsee.edit")) {
-                    e.setCancelled(true);
-                    return;
-                }
-                Bukkit.getScheduler().runTask(this, () -> syncToTarget(m));
-                return;
-            }
-            e.setCancelled(true);
-            Player t = Bukkit.getPlayer(m.target);
-            if (t == null) {
-                viewer.closeInventory();
-                say(viewer, "Игрок вышел из игры.", NamedTextColor.RED);
-                return;
-            }
             switch (raw) {
                 case 45 -> openAdjust(viewer, t, Kind.HP);
                 case 46 -> openAdjust(viewer, t, Kind.FOOD);
@@ -437,45 +545,9 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
 
         if (m.kind == Kind.ENDER) {
-            if (e.getClick() == ClickType.DOUBLE_CLICK) {
-                e.setCancelled(true);
-                return;
-            }
-            if (!inTop) {
-                if (e.isShiftClick()) e.setCancelled(true);
-                return;
-            }
-            int raw = e.getRawSlot();
-            if (raw < 27) {
-                if (!viewer.hasPermission("magicinvsee.edit")) {
-                    e.setCancelled(true);
-                    return;
-                }
-                Bukkit.getScheduler().runTask(this, () -> syncEnder(m));
-                return;
-            }
-            e.setCancelled(true);
-            if (raw == 35) {
-                Player t = Bukkit.getPlayer(m.target);
-                if (t == null) {
-                    viewer.closeInventory();
-                    say(viewer, "Игрок вышел из игры.", NamedTextColor.RED);
-                    return;
-                }
-                openMain(viewer, t);
-            }
+            if (raw == 35) openMain(viewer, t);
             return;
         }
-
-        e.setCancelled(true);
-        if (!inTop) return;
-        Player t = Bukkit.getPlayer(m.target);
-        if (t == null) {
-            viewer.closeInventory();
-            say(viewer, "Игрок вышел из игры.", NamedTextColor.RED);
-            return;
-        }
-        int raw = e.getRawSlot();
         if (m.kind == Kind.WARPS) {
             if (raw == 53) {
                 openMain(viewer, t);
@@ -483,7 +555,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
                 String key = m.warps.get(raw);
                 if (key != null) {
                     viewer.closeInventory();
-                    Bukkit.getScheduler().runTask(this, () -> viewer.performCommand("warp " + key));
+                    viewer.performCommand("warp " + key);
                 }
             }
             return;
@@ -494,13 +566,20 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             } else {
                 RegionInfo r = m.regions.get(raw);
                 World w = r == null ? null : Bukkit.getWorld(r.world());
+                if (r != null && !viewer.hasPermission("magicinvsee.teleport")) {
+                    say(viewer, "Нет права на телепортацию.", NamedTextColor.RED);
+                    return;
+                }
                 if (r != null && w != null) {
                     double cx = (r.minX() + r.maxX() + 1) / 2.0;
                     double cz = (r.minZ() + r.maxZ() + 1) / 2.0;
                     int y = w.getHighestBlockYAt((int) Math.floor(cx), (int) Math.floor(cz)) + 1;
                     viewer.closeInventory();
-                    viewer.teleport(new Location(w, cx, y, cz));
-                    say(viewer, "Телепорт в регион " + r.id() + ".", NamedTextColor.GREEN);
+                    if (viewer.teleport(new Location(w, cx, y, cz))) {
+                        say(viewer, "Телепорт в регион " + r.id() + ".", NamedTextColor.GREEN);
+                    } else {
+                        say(viewer, "Телепортация отменена.", NamedTextColor.RED);
+                    }
                 }
             }
             return;
@@ -509,7 +588,11 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             openMain(viewer, t);
             return;
         }
-        int mult = e.isShiftClick() ? getConfig().getInt("shift-multiplier", 5) : 1;
+        if (!viewer.hasPermission("magicinvsee.edit")) {
+            say(viewer, "Недостаточно прав для изменения.", NamedTextColor.RED);
+            return;
+        }
+        int mult = shift ? getConfig().getInt("shift-multiplier", 5) : 1;
         if (raw == 1) adjust(m.kind, t, 1, mult);
         else if (raw == 3) adjust(m.kind, t, -1, mult);
         else return;
@@ -519,29 +602,30 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onDrag(InventoryDragEvent e) {
         if (!(e.getView().getTopInventory().getHolder(false) instanceof Menu m)) return;
-        if (m.kind != Kind.MAIN && m.kind != Kind.ENDER) {
-            e.setCancelled(true);
-            return;
-        }
-        int limit = m.kind == Kind.MAIN ? 41 : 27;
-        int size = m.kind == Kind.MAIN ? 54 : 36;
-        boolean touchesControls = false;
-        for (int raw : e.getRawSlots()) {
-            if (raw >= limit && raw < size) touchesControls = true;
-        }
-        if (touchesControls || !e.getWhoClicked().hasPermission("magicinvsee.edit")) {
-            e.setCancelled(true);
-            return;
-        }
-        if (m.kind == Kind.MAIN) Bukkit.getScheduler().runTask(this, () -> syncToTarget(m));
-        else Bukkit.getScheduler().runTask(this, () -> syncEnder(m));
+        if (e.getRawSlots().stream().anyMatch(slot -> slot < m.inv.getSize())) e.setCancelled(true);
     }
 
     @EventHandler
-    public void onClose(InventoryCloseEvent e) {
-        if (!(e.getInventory().getHolder(false) instanceof Menu m)) return;
-        if (!e.getPlayer().hasPermission("magicinvsee.edit")) return;
-        if (m.kind == Kind.MAIN) syncToTarget(m);
-        else if (m.kind == Kind.ENDER) syncEnder(m);
+    public void onQuit(PlayerQuitEvent event) {
+        pending.remove(event.getPlayer().getUniqueId());
+        closeMenus(event.getPlayer().getUniqueId());
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        closeMenus(event.getPlayer().getUniqueId());
+    }
+
+    private void closeMenus(UUID target) {
+        for (Player viewer : Bukkit.getOnlinePlayers()) {
+            if (viewer.getOpenInventory().getTopInventory().getHolder(false) instanceof Menu m
+                    && (target == null || m.target.equals(target))) viewer.closeInventory();
+        }
+    }
+
+    @Override
+    public void onDisable() {
+        pending.clear();
+        closeMenus(null);
     }
 }
