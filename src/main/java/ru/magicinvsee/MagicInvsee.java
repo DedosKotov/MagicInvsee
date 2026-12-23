@@ -8,8 +8,6 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.attribute.Attribute;
-import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -41,7 +39,8 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     static final class Menu implements InventoryHolder {
         final Kind kind;
         final UUID target;
-        final Player session;
+        /** Цель для правок: игрок в сети или оффлайн-игрок с файлом той же версии. Null в режиме только просмотра. */
+        final Target subject;
         OfflineReader.Snapshot snapshot;
         String name;
         final Map<Integer, String> warps = new HashMap<>();
@@ -51,7 +50,13 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         Menu(Kind kind, UUID target) {
             this.kind = kind;
             this.target = target;
-            this.session = Bukkit.getPlayer(target);
+            this.subject = null;
+        }
+
+        Menu(Kind kind, Target subject) {
+            this.kind = kind;
+            this.target = subject.id();
+            this.subject = subject;
         }
 
         void init(int size, Component title) {
@@ -138,7 +143,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         if (target == null) {
             say(player, "Игрок не найден в кэше сервера. Укажите UUID.", NamedTextColor.RED);
         } else if (target.getPlayer() != null) {
-            openMain(player, target.getPlayer());
+            openMain(player, Target.online(target.getPlayer()));
         } else {
             loadOffline(player, target, name);
         }
@@ -158,6 +163,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
         UUID id = viewer.getUniqueId();
         UUID targetId = target.getUniqueId();
+        String shown = target.getName() != null ? target.getName() : name;
         Object request = new Object();
         pending.put(id, request);
         Inventory previous = viewer.getOpenInventory().getTopInventory();
@@ -178,14 +184,18 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
                 if (!cursorFree(viewer)) return;
                 Player online = Bukkit.getPlayer(targetId);
                 if (online != null) {
-                    openMain(viewer, online);
+                    openMain(viewer, Target.online(online));
                 } else if (failure instanceof java.io.FileNotFoundException) {
                     say(viewer, "Сохранение игрока не найдено. Проверьте ник или UUID.", NamedTextColor.RED);
                 } else if (failure != null) {
                     reportFailure(viewer, failure);
                 } else {
                     try {
-                        openOffline(viewer, targetId, name, reader.decode(data), Kind.MAIN);
+                        // Полный доступ: основной файл читается и записан этой же версией игры.
+                        Target editable = viewer.hasPermission("magicinvsee.edit") && !data.backup()
+                                ? Target.offline(targetId, shown, getLogger()) : null;
+                        if (editable != null) openMain(viewer, editable);
+                        else openOffline(viewer, targetId, shown, reader.decode(data), Kind.MAIN);
                     } catch (IOException | RuntimeException | LinkageError ex) {
                         reportFailure(viewer, ex);
                     }
@@ -199,6 +209,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         say(viewer, "Не удалось прочитать инвентарь. Подробности в консоли.", NamedTextColor.RED);
     }
 
+    // Режим только просмотра: сохранение в другой версии игры или копия .dat_old, либо нет права magicinvsee.edit.
     private void openOffline(Player viewer, UUID target, String name, OfflineReader.Snapshot data, Kind kind) {
         Menu m = new Menu(kind, target);
         m.snapshot = data;
@@ -215,16 +226,16 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     }
 
     // ---------- Главное меню ----------
-    private void openMain(Player viewer, Player target) {
-        Menu m = new Menu(Kind.MAIN, target.getUniqueId());
-        m.init(54, Component.text("MagicInvsee: " + target.getName()));
+    private void openMain(Player viewer, Target target) {
+        Menu m = new Menu(Kind.MAIN, target);
+        m.init(54, Component.text("MagicInvsee: " + target.name() + (target.isOnline() ? "" : " • офлайн")));
         fillMain(m, target);
         viewer.openInventory(m.inv);
     }
 
-    private void fillMain(Menu m, Player t) {
+    private void fillMain(Menu m, Target t) {
         Inventory in = m.inv;
-        for (int i = 0; i < 41; i++) in.setItem(i, SlotEdit.copy(t.getInventory().getItem(SlotEdit.playerSlot(i))));
+        for (int i = 0; i < 41; i++) in.setItem(i, SlotEdit.copy(t.getItem(SlotEdit.playerSlot(i))));
         for (int i = 41; i < 45; i++) in.setItem(i, pane());
         for (int i = 45; i < 54; i++) in.setItem(i, pane());
         in.setItem(45, icon(Material.GOLDEN_APPLE, "Уровень HP", NamedTextColor.GOLD, "Нажми, чтобы изменить здоровье"));
@@ -236,37 +247,34 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     }
 
     // ---------- Эндер-сундук ----------
-    private void openEnder(Player viewer, Player t) {
-        Menu m = new Menu(Kind.ENDER, t.getUniqueId());
-        m.init(36, Component.text("MagicInvsee: эндер-сундук " + t.getName()));
-        Inventory ec = t.getEnderChest();
-        for (int i = 0; i < 27; i++) m.inv.setItem(i, SlotEdit.copy(ec.getItem(i)));
+    private void openEnder(Player viewer, Target t) {
+        Menu m = new Menu(Kind.ENDER, t);
+        m.init(36, Component.text("MagicInvsee: эндер-сундук " + t.name()));
+        for (int i = 0; i < 27; i++) m.inv.setItem(i, SlotEdit.copy(t.getEnder(i)));
         for (int i = 27; i < 35; i++) m.inv.setItem(i, pane());
         m.inv.setItem(35, backButton());
         viewer.openInventory(m.inv);
     }
 
     // ---------- Меню HP / сытость / опыт ----------
-    private void openAdjust(Player viewer, Player t, Kind kind) {
-        Menu m = new Menu(kind, t.getUniqueId());
-        m.initHopper(Component.text("MagicInvsee: " + t.getName()));
+    private void openAdjust(Player viewer, Target t, Kind kind) {
+        Menu m = new Menu(kind, t);
+        m.initHopper(Component.text("MagicInvsee: " + t.name()));
         fillAdjust(m, t);
         viewer.openInventory(m.inv);
     }
 
-    private void fillAdjust(Menu m, Player t) {
+    private void fillAdjust(Menu m, Target t) {
         Inventory in = m.inv;
         in.setItem(0, pane());
         in.setItem(4, backButton());
         int shift = getConfig().getInt("shift-multiplier", 5);
         if (m.kind == Kind.HP) {
             int step = getConfig().getInt("steps.hp", 2);
-            AttributeInstance a = t.getAttribute(Attribute.MAX_HEALTH);
-            double max = a == null ? 20.0 : a.getValue();
             in.setItem(1, icon(Material.LIME_DYE, "Добавить HP", NamedTextColor.GREEN,
                     "ЛКМ: +" + step, "Shift: +" + step * shift));
             in.setItem(2, icon(Material.GOLDEN_APPLE, "Уровень HP", NamedTextColor.GOLD,
-                    String.format(Locale.ROOT, "Здоровье: %.1f / %.1f", t.getHealth(), max)));
+                    String.format(Locale.ROOT, "Здоровье: %.1f / %.1f", t.health(), t.maxHealth())));
             in.setItem(3, icon(Material.RED_DYE, "Понизить HP", NamedTextColor.RED,
                     "ЛКМ: -" + step, "Shift: -" + step * shift));
         } else if (m.kind == Kind.FOOD) {
@@ -274,7 +282,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             in.setItem(1, icon(Material.LIME_DYE, "Добавить сытость", NamedTextColor.GREEN,
                     "ЛКМ: +" + step, "Shift: +" + step * shift));
             in.setItem(2, icon(Material.COOKED_BEEF, "Уровень сытости", NamedTextColor.GOLD,
-                    "Сытость: " + t.getFoodLevel() + " / 20"));
+                    "Сытость: " + t.food() + " / 20"));
             in.setItem(3, icon(Material.RED_DYE, "Понизить сытость", NamedTextColor.RED,
                     "ЛКМ: -" + step, "Shift: -" + step * shift));
         } else {
@@ -282,29 +290,29 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             in.setItem(1, icon(Material.LIME_DYE, "Добавить опыт", NamedTextColor.GREEN,
                     "ЛКМ: +" + step + " ур.", "Shift: +" + step * shift + " ур."));
             in.setItem(2, icon(Material.EXPERIENCE_BOTTLE, "Уровень опыта", NamedTextColor.GOLD,
-                    "Уровень: " + t.getLevel(), "Всего очков: " + t.getTotalExperience()));
+                    "Уровень: " + t.level(), "Всего очков: " + t.totalXp()));
             in.setItem(3, icon(Material.RED_DYE, "Понизить опыт", NamedTextColor.RED,
                     "ЛКМ: -" + step + " ур.", "Shift: -" + step * shift + " ур."));
         }
     }
 
-    private void adjust(Kind kind, Player t, int dir, int mult) {
+    private boolean adjust(Kind kind, Target t, int dir, int mult) {
         switch (kind) {
             case HP -> {
-                AttributeInstance a = t.getAttribute(Attribute.MAX_HEALTH);
-                double max = a == null ? 20.0 : a.getValue();
-                double v = t.getHealth() + dir * mult * getConfig().getInt("steps.hp", 2);
-                t.setHealth(Math.max(1.0, Math.min(max, v)));
+                double v = t.health() + dir * mult * getConfig().getInt("steps.hp", 2);
+                return t.setHealth(Math.max(1.0, Math.min(t.maxHealth(), v)));
             }
             case FOOD -> {
-                int v = t.getFoodLevel() + dir * mult * getConfig().getInt("steps.food", 2);
-                t.setFoodLevel(Math.max(0, Math.min(20, v)));
+                int v = t.food() + dir * mult * getConfig().getInt("steps.food", 2);
+                return t.setFood(Math.max(0, Math.min(20, v)));
             }
             case XP -> {
-                int v = t.getLevel() + dir * mult * getConfig().getInt("steps.xp", 1);
-                t.setLevel(Math.max(0, v));
+                int v = t.level() + dir * mult * getConfig().getInt("steps.xp", 1);
+                return t.setLevel(Math.max(0, v));
             }
-            default -> { }
+            default -> {
+                return true;
+            }
         }
     }
 
@@ -329,7 +337,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         return result;
     }
 
-    private void openWarps(Player viewer, Player t) {
+    private void openWarps(Player viewer, Target t) {
         Plugin warpMc = Bukkit.getPluginManager().getPlugin("WarpMc");
         if (warpMc == null || !warpMc.isEnabled()) {
             say(viewer, "Плагин WarpMc не установлен или отключён.", NamedTextColor.RED);
@@ -337,15 +345,15 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
         List<WarpInfo> warps;
         try {
-            warps = loadWarpMcWarps(warpMc, t.getUniqueId());
+            warps = loadWarpMcWarps(warpMc, t.id());
         } catch (ReflectiveOperationException | ClassCastException ex) {
             getLogger().warning("Не удалось получить варпы из WarpMc: " + ex);
             say(viewer, "Не удалось получить варпы из WarpMc. Подробности в консоли.", NamedTextColor.RED);
             return;
         }
 
-        Menu m = new Menu(Kind.WARPS, t.getUniqueId());
-        m.init(54, Component.text("MagicInvsee: варпы " + t.getName()));
+        Menu m = new Menu(Kind.WARPS, t);
+        m.init(54, Component.text("MagicInvsee: варпы " + t.name()));
         int slot = 0;
         for (WarpInfo w : warps) {
             if (slot >= 45) break;
@@ -423,7 +431,7 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         return result;
     }
 
-    private void openRegions(Player viewer, Player t) {
+    private void openRegions(Player viewer, Target t) {
         Plugin wg = Bukkit.getPluginManager().getPlugin("WorldGuard");
         if (wg == null || !wg.isEnabled()) {
             say(viewer, "Плагин WorldGuard не установлен или отключён.", NamedTextColor.RED);
@@ -431,15 +439,15 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
         }
         List<RegionInfo> regions;
         try {
-            regions = loadRegions(wg, t.getUniqueId());
+            regions = loadRegions(wg, t.id());
         } catch (ReflectiveOperationException | ClassCastException ex) {
             getLogger().warning("Не удалось получить регионы из WorldGuard: " + ex);
             say(viewer, "Не удалось получить регионы из WorldGuard. Подробности в консоли.", NamedTextColor.RED);
             return;
         }
 
-        Menu m = new Menu(Kind.REGIONS, t.getUniqueId());
-        m.init(54, Component.text("MagicInvsee: регионы " + t.getName()));
+        Menu m = new Menu(Kind.REGIONS, t);
+        m.init(54, Component.text("MagicInvsee: регионы " + t.name()));
         int slot = 0;
         for (RegionInfo r : regions) {
             if (slot >= 45) break;
@@ -499,16 +507,15 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
     }
 
     private static boolean active(Menu m) {
-        return m.session != null && m.session.isOnline() && !m.session.isDead()
-                && Bukkit.getPlayer(m.target) == m.session;
+        return m.subject != null && m.subject.valid();
     }
 
     private void editSlot(Player viewer, Menu m, int raw, boolean right) {
         boolean main = m.kind == Kind.MAIN;
-        Inventory source = main ? m.session.getInventory() : m.session.getEnderChest();
+        Target t = m.subject;
         int slot = main ? SlotEdit.playerSlot(raw) : raw;
-        ItemStack live = source.getItem(slot);
-        SlotEdit edit = SlotEdit.plan(m.inv.getItem(raw), live, viewer.getItemOnCursor(), right, source.getMaxStackSize());
+        ItemStack live = main ? t.getItem(slot) : t.getEnder(slot);
+        SlotEdit edit = SlotEdit.plan(m.inv.getItem(raw), live, viewer.getItemOnCursor(), right, t.capacity());
         if (edit == null) {
             m.inv.setItem(raw, SlotEdit.copy(live));
             say(viewer, "Перенос отменён. Проверьте содержимое и лимит слота.", NamedTextColor.YELLOW);
@@ -524,13 +531,18 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             var gear = edit.slot().getData(io.papermc.paper.datacomponent.DataComponentTypes.EQUIPPABLE);
             if (gear == null || gear.slot() != expected || edit.slot().getAmount() != 1) return;
         }
-        source.setItem(slot, edit.slot());
+        boolean saved = main ? t.setItem(slot, edit.slot()) : t.setEnder(slot, edit.slot());
+        if (!saved) {
+            m.inv.setItem(raw, SlotEdit.copy(live));
+            say(viewer, "Не удалось сохранить данные игрока. Подробности в консоли.", NamedTextColor.RED);
+            return;
+        }
         viewer.setItemOnCursor(edit.cursor());
-        m.inv.setItem(raw, SlotEdit.copy(source.getItem(slot)));
+        m.inv.setItem(raw, SlotEdit.copy(main ? t.getItem(slot) : t.getEnder(slot)));
     }
 
     private void navigate(Player viewer, Menu m, int raw, boolean shift) {
-        Player t = m.session;
+        Target t = m.subject;
         if (m.kind == Kind.MAIN) {
             switch (raw) {
                 case 45 -> openAdjust(viewer, t, Kind.HP);
@@ -593,9 +605,11 @@ public final class MagicInvsee extends JavaPlugin implements Listener {
             return;
         }
         int mult = shift ? getConfig().getInt("shift-multiplier", 5) : 1;
-        if (raw == 1) adjust(m.kind, t, 1, mult);
-        else if (raw == 3) adjust(m.kind, t, -1, mult);
+        boolean changed;
+        if (raw == 1) changed = adjust(m.kind, t, 1, mult);
+        else if (raw == 3) changed = adjust(m.kind, t, -1, mult);
         else return;
+        if (!changed) say(viewer, "Не удалось сохранить данные игрока. Подробности в консоли.", NamedTextColor.RED);
         fillAdjust(m, t);
     }
 
