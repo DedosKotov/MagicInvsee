@@ -24,6 +24,12 @@
       <version>26.2.build.135-stable</version>
       <scope>provided</scope>
     </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.13.4</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
   <build>
     <finalName>MagicInvsee-0.1.0</finalName>
